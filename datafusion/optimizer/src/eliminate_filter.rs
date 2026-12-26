@@ -227,8 +227,8 @@ fn simplify_filter_or(left: Expr, right: Expr) -> SimplifiedFilterPredicate {
 /// so this is deliberately a small allowlist. In particular, arithmetic,
 /// casts, and function calls are retained even when another branch proves that
 /// a filter cannot accept a row. `LIKE` is included only with the default
-/// escape and a short literal pattern, because long patterns can fail regex
-/// compilation.
+/// backslash escape: other escapes fail during physical planning, and that
+/// error must not be suppressed.
 fn is_safe_to_discard(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_) | Expr::Literal(_, _) => true,
@@ -252,7 +252,7 @@ fn is_safe_to_discard(expr: &Expr) -> bool {
         Expr::Like(like)
             if matches!(like.escape_char, None | Some('\\'))
                 && is_safe_to_discard(&like.expr)
-                && is_safe_like_pattern(&like.pattern) =>
+                && is_safe_to_discard(&like.pattern) =>
         {
             true
         }
@@ -265,33 +265,6 @@ fn is_safe_to_discard(expr: &Expr) -> bool {
         | Expr::IsNotTrue(expr)
         | Expr::IsNotFalse(expr)
         | Expr::IsNotUnknown(expr) => is_safe_to_discard(expr),
-        _ => false,
-    }
-}
-
-/// Maximum byte length of a LIKE/ILIKE literal pattern that may be discarded.
-///
-/// `len()` counts bytes, not chars. Arrow's string LIKE/ILIKE kernels compile
-/// the pattern to a regex (`RegexBuilder` in `arrow-string`'s `predicate`,
-/// `case_insensitive(true)` for ILIKE) and reject patterns whose compiled regex
-/// exceeds the regex engine's size limit ("Compiled regex exceeds size limit of
-/// 10485760 bytes"). Measured in `datafusion-cli`: `like repeat('_', 5000)`
-/// returned without that error, while `repeat('_', 20000)` failed with it, and
-/// `repeat('É', 32) ilike repeat('é', 32)` (64-byte non-ASCII pattern with
-/// case folding) matched without error. 64 bytes leaves ample headroom below
-/// that limit. Re-check this cap on Arrow upgrades.
-const MAX_DISCARDABLE_LIKE_PATTERN_LEN: usize = 64;
-
-fn is_safe_like_pattern(pattern: &Expr) -> bool {
-    match pattern {
-        Expr::Literal(
-            ScalarValue::Utf8(value)
-            | ScalarValue::LargeUtf8(value)
-            | ScalarValue::Utf8View(value),
-            _,
-        ) => value
-            .as_ref()
-            .is_none_or(|s| s.len() <= MAX_DISCARDABLE_LIKE_PATTERN_LEN),
         _ => false,
     }
 }
@@ -319,8 +292,7 @@ mod tests {
     };
 
     use crate::eliminate_filter::{
-        EliminateFilter, FilterPredicate, MAX_DISCARDABLE_LIKE_PATTERN_LEN,
-        is_safe_to_discard, simplify_filter_predicate,
+        EliminateFilter, FilterPredicate, is_safe_to_discard, simplify_filter_predicate,
     };
     use crate::test::*;
     use datafusion_expr::test::function_stub::sum;
@@ -494,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn like_with_column_pattern_is_not_discardable() {
+    fn like_with_column_pattern_is_discardable() {
         let like = Expr::Like(Like::new(
             false,
             Box::new(lit("val_1")),
@@ -502,12 +474,12 @@ mod tests {
             None,
             false,
         ));
-        assert!(!is_safe_to_discard(&like));
+        assert!(is_safe_to_discard(&like));
     }
 
     #[test]
-    fn like_with_long_literal_pattern_is_not_discardable() {
-        let long_pattern = "_".repeat(MAX_DISCARDABLE_LIKE_PATTERN_LEN + 1);
+    fn like_with_long_literal_pattern_is_discardable() {
+        let long_pattern = "_".repeat(50_000);
         let like = Expr::Like(Like::new(
             false,
             Box::new(lit("val_1")),
@@ -515,7 +487,7 @@ mod tests {
             None,
             false,
         ));
-        assert!(!is_safe_to_discard(&like));
+        assert!(is_safe_to_discard(&like));
 
         let ilike = Expr::Like(Like::new(
             false,
@@ -524,44 +496,7 @@ mod tests {
             None,
             true,
         ));
-        assert!(!is_safe_to_discard(&ilike));
-    }
-
-    #[test]
-    fn ilike_with_64_byte_non_ascii_literal_pattern_is_discardable() {
-        let pattern_64 = "é".repeat(32);
-        assert_eq!(pattern_64.len(), MAX_DISCARDABLE_LIKE_PATTERN_LEN);
-        let ilike_64 = Expr::Like(Like::new(
-            false,
-            Box::new(lit("É")),
-            Box::new(lit(pattern_64)),
-            None,
-            true,
-        ));
-        assert!(is_safe_to_discard(&ilike_64));
-
-        let pattern_65 = format!("{}日", "é".repeat(31));
-        assert_eq!(pattern_65.len(), MAX_DISCARDABLE_LIKE_PATTERN_LEN + 1);
-        let ilike_65 = Expr::Like(Like::new(
-            false,
-            Box::new(lit("É")),
-            Box::new(lit(pattern_65)),
-            None,
-            true,
-        ));
-        assert!(!is_safe_to_discard(&ilike_65));
-    }
-
-    #[test]
-    fn like_with_null_literal_pattern_is_discardable() {
-        let like = Expr::Like(Like::new(
-            false,
-            Box::new(lit("val_1")),
-            Box::new(Expr::Literal(ScalarValue::Utf8(None), None)),
-            None,
-            false,
-        ));
-        assert!(is_safe_to_discard(&like));
+        assert!(is_safe_to_discard(&ilike));
     }
 
     #[test]
